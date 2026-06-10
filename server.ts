@@ -1,117 +1,131 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
 import express from 'express';
-import mongoose from 'mongoose';
-import cors from 'cors';
-import dotenv from 'dotenv';
 import path from 'path';
-import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
-import bcrypt from 'bcryptjs';
-import jwt from 'jsonwebtoken';
+import { GoogleGenAI, Type } from '@google/genai';
+import dotenv from 'dotenv';
 
 dotenv.config();
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
 
 const app = express();
 const PORT = 3000;
 
-// Middleware
-app.use(cors());
 app.use(express.json());
 
-// MongoDB Connection
-const MONGODB_URI = process.env.MONGODB_URI || 'mongodb://localhost:27017/auth_db';
-const JWT_SECRET = process.env.JWT_SECRET || 'fallback_secret';
+// Lazy-initialize Gemini client
+let geminiClient: GoogleGenAI | null = null;
 
-mongoose.connect(MONGODB_URI)
-  .then(() => console.log('Connected to MongoDB'))
-  .catch(err => console.error('MongoDB connection error:', err));
-
-// User Schema
-const userSchema = new mongoose.Schema({
-  name: { type: String, required: true },
-  email: { type: String, required: true, unique: true },
-  password: { type: String, required: true },
-}, { timestamps: true });
-
-const User = mongoose.model('User', userSchema);
-
-// Auth Routes
-app.post('/api/auth/register', async (req, res) => {
-  try {
-    const { name, email, password } = req.body;
-
-    // Check if user exists
-    const existingUser = await User.findOne({ email });
-    if (existingUser) {
-      return res.status(400).json({ message: 'User already exists' });
+function getGemini() {
+  if (!geminiClient) {
+    const key = process.env.GEMINI_API_KEY;
+    if (!key) {
+      throw new Error('GEMINI_API_KEY is not defined in the environment secrets.');
     }
-
-    // Hash password
-    const hashedPassword = await bcrypt.hash(password, 10);
-
-    // Create user
-    const user = new User({ name, email, password: hashedPassword });
-    await user.save();
-
-    res.status(201).json({ message: 'User registered successfully' });
-  } catch (error) {
-    res.status(500).json({ message: 'Server error' });
-  }
-});
-
-app.post('/api/auth/login', async (req, res) => {
-  try {
-    const { email, password } = req.body;
-
-    // Find user
-    const user = await User.findOne({ email });
-    if (!user) {
-      return res.status(400).json({ message: 'Invalid credentials' });
-    }
-
-    // Check password
-    const isMatch = await bcrypt.compare(password, user.password);
-    if (!isMatch) {
-      return res.status(400).json({ message: 'Invalid credentials' });
-    }
-
-    // Generate JWT
-    const token = jwt.sign({ userId: user._id }, JWT_SECRET, { expiresIn: '1h' });
-
-    res.json({
-      token,
-      user: {
-        id: user._id,
-        name: user.name,
-        email: user.email
-      }
+    geminiClient = new GoogleGenAI({
+      apiKey: key,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
     });
-  } catch (error) {
-    res.status(500).json({ message: 'Server error' });
   }
-});
+  return geminiClient;
+}
 
-// Protected Route Example
-app.get('/api/auth/me', async (req, res) => {
+// REST API proxy for AI Quick Notes with Gemini
+app.post('/api/gemini/notes', async (req, res) => {
   try {
-    const token = req.headers.authorization?.split(' ')[1];
-    if (!token) return res.status(401).json({ message: 'No token provided' });
+    const { logs, businessName } = req.body;
 
-    const decoded = jwt.verify(token, JWT_SECRET) as { userId: string };
-    const user = await User.findById(decoded.userId).select('-password');
-    
-    if (!user) return res.status(404).json({ message: 'User not found' });
-    
-    res.json(user);
-  } catch (error) {
-    res.status(401).json({ message: 'Invalid token' });
+    if (!logs || !Array.isArray(logs)) {
+      res.status(400).json({ error: 'logs array is required' });
+      return;
+    }
+
+    const ai = getGemini();
+
+    const formattedLogs = logs
+      .map(
+        (log: any) =>
+          `[${log.created_at || 'date'}] [${log.module || 'General'}] ${log.action}: ${log.details}`
+      )
+      .join('\n');
+
+    const prompt = `You are a professional business strategic analyst and system assistant for a business named "${
+      businessName || 'our Enterprise'
+    }".
+We have a list of recent operations and actions from our system Audit Trail logs.
+Based on these logs, please generate 2 to 4 highly-relevant and logical "Suggested Action Items" or "Follow-Up business notes".
+
+Audit Trail Logs:
+${formattedLogs || 'No recent logs registered yet.'}
+
+Provide a JSON object containing:
+1. "summary": A brief 1-sentence supportive and analytical system summary of current status, e.g., "Operations are stable after reset, but low stock requires quick replenishment orders." Keep it short.
+2. "actions": An array of suggested action objects. Each has:
+   - "id": a unique string (e.g. "note_1", "note_2")
+   - "title": short, crisp title for the recommendation (e.g., "Supplier Re-engagement" or "Audit Outstanding Pending Balances")
+   - "description": 1 or 2 concrete sentences explaining what the user should do next and why based on the history.
+   - "urgency": "high" | "medium" | "low"
+   - "module": the system module name (e.g. "Inventory", "Sales", "Customers", "Expenses", "Suppliers", or "Settings")`;
+
+    const response = await ai.models.generateContent({
+      model: 'gemini-3.5-flash',
+      contents: prompt,
+      config: {
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            summary: {
+              type: Type.STRING,
+              description: 'A 1-sentence executive analytical summary of the logs.',
+            },
+            actions: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  id: { type: Type.STRING },
+                  title: { type: Type.STRING },
+                  description: { type: Type.STRING },
+                  urgency: {
+                    type: Type.STRING,
+                    description: 'The urgency level: high, medium, or low',
+                  },
+                  module: { type: Type.STRING },
+                },
+                required: ['id', 'title', 'description', 'urgency', 'module'],
+              },
+            },
+          },
+          required: ['summary', 'actions'],
+        },
+      },
+    });
+
+    const resultText = response.text;
+    if (!resultText) {
+      throw new Error('Received empty response text from Gemini API');
+    }
+
+    const parsedResult = JSON.parse(resultText);
+    res.json(parsedResult);
+  } catch (error: any) {
+    console.error('Gemini notes endpoint failure:', error);
+    res.status(500).json({
+      error: error.message || 'Failed to generate recommendations with Gemini API',
+    });
   }
 });
 
-// Vite Middleware Integration
 async function startServer() {
+  // Serve frontend assets and SPA Fallback
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
       server: { middlewareMode: true },
@@ -127,8 +141,10 @@ async function startServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Server running on http://localhost:${PORT}`);
+    console.log(`Full-stack server booting securely on port ${PORT}`);
   });
 }
 
-startServer();
+startServer().catch((error) => {
+  console.error('Critical server startup failure:', error);
+});

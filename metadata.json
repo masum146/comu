@@ -1,6 +1,8 @@
 {
-  "name": "SecureAuth Full-Stack",
-  "description": "A modern full-stack authentication system with React, Express, and MongoDB.",
-  "requestFramePermissions": [],
-  "majorCapabilities": []
+  "name": "ManageMe",
+  "description": "A comprehensive local business management frontend ready to connect with Supabase.",
+  "requestFramePermissions": [
+    "camera"
+  ],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }
